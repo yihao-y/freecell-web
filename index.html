@@ -132,6 +132,7 @@ body:has(.solution-dock) #toast{bottom:155px}
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="overlay" class="overlay" hidden><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
   <script src="./netcell-deal.js"></script>
+  <script src="./elo-stats.js"></script>
   <script>
 (()=>{
 "use strict";
@@ -886,6 +887,70 @@ function chartSVG(records,n){
   const labels=[0,mid,subset.length-1].filter((v,i,a)=>a.indexOf(v)===i).map(i=>`<text x="${p(X(i))}" y="236" text-anchor="${i===0?'start':i===subset.length-1?'end':'middle'}" font-size="11" fill="#b8cfbf">第${records.length-subset.length+i+1}局</text>`).join('');
   return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="最近${subset.length}局完成用时及10局滚动平均曲线">${ticks}<polyline points="${pts(values)}" fill="none" stroke="#e1eedc" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><polyline points="${pts(averages)}" fill="none" stroke="#d4c292" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>${pointEls}${labels}</svg>`;
 }
+async function updateEloStats() {
+  const section = document.getElementById("elo-stats-section");
+  if (!section) return;
+  section.innerHTML = '<h3>NetCELL 牌面实际难度（Elo 五等分）</h3><p class="stats-note">正在读取本地 Elo 数据…</p>';
+  try {
+    const levels = await NetCellElo.readAll();
+    if (!section.isConnected) return;
+    const imported = Array.from(levels.keys()).sort((a, b) => a - b);
+    const missing = Array.from({length: 8}, (_, i) => i + 5).filter(d => !levels.has(d));
+    const byBand = Array.from({length: 5}, () => []);
+    let unmatched = 0;
+    for (const record of completedRecords()) {
+      if (sourceOf(record) !== "net") continue;
+      const values = levels.get(difficultyOf(record));
+      const band = NetCellElo.tier(values && values[record.number]);
+      if (band === null) unmatched++;
+      else byBand[band - 1].push(Number(record.elapsed));
+    }
+
+    const rows = byBand.map((times, i) => {
+      return "<tr><td>" + NetCellElo.BAND_LABELS[i] + "</td><td>" + times.length +
+        "</td><td>" + displayTime(mean(times)) +
+        "</td><td>" + displayTime(median(times)) + "</td></tr>";
+    }).join("");
+    const coverage = imported.length ?
+      "已导入原始难度 " + imported.join("、") + "，缺少 " + (missing.length ? missing.join("、") : "无") + "。" :
+      "尚未导入 Elo 数据。";
+    const incomplete = unmatched ?
+      "另有 " + unmatched + " 局已完成 NetCELL 牌局尚无法匹配 Elo，未计入表格。" : "";
+    section.innerHTML =
+      '<h3>NetCELL 牌面实际难度（Elo 五等分）</h3>' +
+      '<p class="stats-note">原难度5–12仍用于发牌。按全部262,144副牌的 Elo 分布划分五档，只统计你完成的 NetCELL 牌局用时；不包含微软牌局。</p>' +
+      (imported.length ?
+        '<table class="net-stats"><thead><tr><th>实际难度</th><th>完成局数</th><th>平均用时</th><th>用时中位数</th></tr></thead><tbody>' + rows + '</tbody></table>' : "") +
+      '<p class="stats-note">' + coverage + (incomplete ? " " + incomplete : "") +
+      ' 每档约占全部牌局的20%；Elo 统计来自你自行导入的 Freecell.net CSV。</p>' +
+      '<div class="actions" style="margin:12px 0 4px"><button id="elo-import-btn" type="button">导入 Elo CSV（可多选）</button>' +
+      '<input id="elo-import-input" type="file" accept=".csv,text/csv" multiple hidden></div>' +
+      '<p id="elo-import-status" class="stats-note" role="status">选择先前导出的 level5 CSV 和 levels6–12 CSV；可分别导入，数据会留在当前浏览器，不写入 GitHub 或游戏存档。</p>';
+    const button = section.querySelector("#elo-import-btn");
+    const input = section.querySelector("#elo-import-input");
+    const statusLine = section.querySelector("#elo-import-status");
+    button.onclick = () => input.click();
+    input.onchange = async () => {
+      if (!input.files || !input.files.length) return;
+      button.disabled = true;
+      statusLine.textContent = "正在校验并保存 CSV，请不要关闭页面…";
+      try {
+        const loaded = await NetCellElo.importFiles(input.files);
+        await updateEloStats();
+        const result = document.getElementById("elo-import-status");
+        if (result) result.textContent = "已成功导入难度 " + loaded.join("、") + "，每级32,768副牌，未改动个人历史。";
+      } catch (err) {
+        statusLine.textContent = "导入失败：" + err.message;
+        button.disabled = false;
+      }
+    };
+  } catch (err) {
+    if (section.isConnected) {
+      section.innerHTML = '<h3>NetCELL 牌面实际难度（Elo 五等分）</h3><p id="elo-error" class="stats-note"></p>';
+      section.querySelector("#elo-error").textContent = "无法读取本地 Elo 数据：" + err.message;
+    }
+  }
+}
 function statistics(){
   // The current storage schema keeps one record per deal number. A replay or restart
   // does not add another attempt; statistics therefore describe saved completed deals.
@@ -910,6 +975,10 @@ function statistics(){
     extra.innerHTML='<h3>NetCELL 按难度统计</h3><table class="net-stats"><thead><tr><th>难度</th><th>保存局数</th><th>已完成</th><th>完成用时中位数</th></tr></thead><tbody>'+rows+'</tbody></table><p class="stats-note">这里的保存局数不是全部尝试次数；未完成也不等同于失败。未使用外部 ELO 数据。</p>';
     $('stats-chart').after(extra);
   }
+  const eloSection=document.createElement('section');
+  eloSection.id='elo-stats-section';
+  $('modal').appendChild(eloSection);
+  void updateEloStats();
 }
 
 function history(){
